@@ -257,6 +257,7 @@ class IRCompactMILNet(nn.Module):
         mil_fusion_weight: float = 0.5,
         mil_max_weight: float = 0.6,
         dropout_prob: float = 0.3,
+        local_mil_decoupled: bool = False,
     ) -> None:
         super().__init__()
         self.num_channels = num_channels
@@ -265,6 +266,7 @@ class IRCompactMILNet(nn.Module):
         self.cdc_theta = float(cdc_theta)
         self.mil_fusion_weight = float(mil_fusion_weight)
         self.mil_max_weight = float(mil_max_weight)
+        self.local_mil_decoupled = bool(local_mil_decoupled)
 
         c_stem = _make_divisible(32 * width_mult, divisor=16)
         c_s1 = _make_divisible(48 * width_mult, divisor=16)
@@ -288,11 +290,20 @@ class IRCompactMILNet(nn.Module):
             ),
         )
 
-        # Stage 1: 64 -> 32
+        # Stage 1: 64 -> 32 (omit global SE when local_mil_decoupled=True so MIL stays strictly local)
         self.stage1 = nn.Sequential(
             InvertedResidualBlock(c_stem, c_s1, stride=2, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
             InvertedResidualBlock(c_s1, c_s1, stride=1, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
-            InvertedResidualBlock(c_s1, c_s1, stride=1, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta, use_se=True),
+            InvertedResidualBlock(
+                c_s1,
+                c_s1,
+                stride=1,
+                kernel_size=3,
+                expand_ratio=3.0,
+                use_cdc=use_cdc,
+                cdc_theta=cdc_theta,
+                use_se=(not self.local_mil_decoupled),
+            ),
         )
         self.mixstyle1 = IRMixStyle(p=mixstyle_p, alpha=mixstyle_alpha)
 
@@ -348,7 +359,14 @@ class IRCompactMILNet(nn.Module):
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         x = self.stem(x)
         x = self.mixstyle1(self.stage1(x))
-        feat_s2 = self.mixstyle2(self.stage2(x))  # [B, c_s2, 16, 16]
+        if self.local_mil_decoupled:
+            # Tap local 16x16 RepCDC features BEFORE stage2[2]/stage2[3] global SE blocks (strict RF=51x51)
+            feat_s2_local = self.stage2[1](self.stage2[0](x))
+            feat_s2 = self.mixstyle2(self.stage2[3](self.stage2[2](feat_s2_local)))
+            mil_in = feat_s2_local
+        else:
+            feat_s2 = self.mixstyle2(self.stage2(x))  # [B, c_s2, 16, 16]
+            mil_in = feat_s2
         feat_s3 = self.stage3(feat_s2)            # [B, c_s3, 8, 8]
 
         # Global branch
@@ -356,7 +374,7 @@ class IRCompactMILNet(nn.Module):
         global_logits = self.global_cls(self.dropout(g))
 
         # Local 16x16 Patch-MIL branch (always active!)
-        patch_map, bag_spoof_logit = self.patch_mil_head(feat_s2)
+        patch_map, bag_spoof_logit = self.patch_mil_head(mil_in)
         mil_2cls = torch.cat([-0.5 * bag_spoof_logit, 0.5 * bag_spoof_logit], dim=1)
 
         final_logits = global_logits + self.mil_fusion_weight * mil_2cls
@@ -410,6 +428,7 @@ def build_ir_next_model(
     mil_fusion_weight: float = 0.5,
     mil_max_weight: float = 0.6,
     dropout_prob: float = 0.3,
+    local_mil_decoupled: bool = False,
 ) -> IRCompactMILNet:
     arch_norm = arch.strip().lower()
     if arch_norm != "ir_compact_mil":
@@ -424,6 +443,7 @@ def build_ir_next_model(
         mil_fusion_weight=mil_fusion_weight,
         mil_max_weight=mil_max_weight,
         dropout_prob=dropout_prob,
+        local_mil_decoupled=local_mil_decoupled,
     )
 
 

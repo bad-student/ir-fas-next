@@ -65,6 +65,7 @@ def load_checkpoint_model(
         mil_fusion_weight=float(cfg.get("mil_fusion_weight", 0.5)),
         mil_max_weight=float(cfg.get("mil_max_weight", 0.6)),
         dropout_prob=float(cfg.get("dropout", 0.3)),
+        local_mil_decoupled=bool(cfg.get("local_mil_decoupled", False)),
     )
     state_dict = ckpt.get("model_state_dict", ckpt)
     cleaned = {

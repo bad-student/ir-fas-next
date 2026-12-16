@@ -186,6 +186,50 @@ class TestIRCompactMILNet(unittest.TestCase):
         self.assertAlmostEqual(crit.label_smoothing, 0.002)
         self.assertAlmostEqual(crit.bce_smoothing, 0.01)
 
+    def test_ablation_c_decoupled_mil_strict_spatial_locality_and_onnx(self) -> None:
+        cfg = IRNextConfig.from_json(PROJECT_ROOT / "configs/ablation_c.json")
+        self.assertTrue(cfg.local_mil_decoupled)
+
+        torch.manual_seed(123)
+        model = build_ir_next_model(width_mult=1.0, local_mil_decoupled=True)
+        model.eval()
+
+        # Perturbing bottom-right corner (96:128, 96:128) must have EXACT zero effect on top-left patches (0:4, 0:4)
+        x1 = torch.randn(1, 1, 128, 128)
+        x2 = x1.clone()
+        x2[:, :, 96:, 96:] = x2[:, :, 96:, 96:] + 5.0
+        with torch.no_grad():
+            pm1 = model(x1, return_details=True)["patch_spoof_map"]
+            pm2 = model(x2, return_details=True)["patch_spoof_map"]
+        top_left_diff = float((pm1[:, :, :4, :4] - pm2[:, :, :4, :4]).abs().max().item())
+        bottom_right_diff = float((pm1[:, :, 12:, 12:] - pm2[:, :, 12:, 12:]).abs().max().item())
+        self.assertEqual(top_left_diff, 0.0)
+        self.assertGreater(bottom_right_diff, 1e-4)
+
+        # Reparameterization + ONNX FP32 + head=FP32 static INT8 must all work identically
+        deploy = model.get_deploy_model(temperature=1.5)
+        max_diff = verify_reparameterization(model, deploy, input_size=128, temperature=1.5)
+        self.assertLess(max_diff, 1e-4)
+        budget = summarize_edge_budget(deploy, input_size=128)
+        self.assertLess(budget["params_M"], 1.2)
+        self.assertLess(budget["macs_M"], 160.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fp32_path = Path(tmpdir) / "c_fp32.onnx"
+            int8_path = Path(tmpdir) / "c_int8.onnx"
+            export_fp32_onnx(deploy, fp32_path, input_size=128)
+            excluded = collect_output_head_nodes(fp32_path)
+            self.assertTrue(any("global_cls" in n for n in excluded))
+            calib = [
+                np.random.uniform(-1.0, 1.0, size=(1, 1, 128, 128)).astype(np.float32)
+                for _ in range(8)
+            ]
+            quantize_onnx_model(fp32_path, int8_path, quant_mode="static", calib_batches=calib, keep_head_fp32=True)
+            eng = IRNextONNXEngine(int8_path)
+            probs = eng.predict_batch(x1.numpy())
+            self.assertEqual(probs.shape, (1,))
+            self.assertTrue(np.all(np.isfinite(probs)))
+
 
 if __name__ == "__main__":
     unittest.main()

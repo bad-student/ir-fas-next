@@ -22,6 +22,7 @@ class IRNextConfig:
     mil_fusion_weight: float = 0.5
     mil_max_weight: float = 0.6
     dropout: float = 0.3
+    local_mil_decoupled: bool = False
 
     # Optimization
     epochs: int = 25

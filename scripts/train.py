@@ -257,6 +257,7 @@ def main() -> None:
         mil_fusion_weight=cfg.mil_fusion_weight,
         mil_max_weight=cfg.mil_max_weight,
         dropout_prob=cfg.dropout,
+        local_mil_decoupled=cfg.local_mil_decoupled,
     ).to(device)
 
     deploy_preview = model.get_deploy_model()
