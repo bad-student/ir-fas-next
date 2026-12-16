@@ -9,13 +9,15 @@ failure modes observed on CeFA + CASIA-SURF:
 2. IRMixStyle (training-only, zero deploy cost):
    - Random channel-wise style mixing across samples in Stage 1 & Stage 2
      to close the CeFA <-> SURF IR sensor domain gap.
-3. Pure-CNN Large-Kernel Stage 3 (5x5 DW at 8x8) + Active PatchMILHead:
+3. Pure-CNN Large-Kernel Stage 3 (5x5 DW at 8x8) + Decoupled Local 16x16 PatchMILHead:
    - 5x5 depthwise convolutions at 8x8 provide wide cross-region context without
      INT8-sensitive MHSA/Softmax ops.
-   - Active-at-inference 8x8 PatchMILHead aggregates via asymmetric
-     `0.6 * GlobalMaxPool + 0.4 * GlobalAvgPool`, catching partial cutout masks
-     (01_e_s / 02_e_b) even when real eyes are exposed.
-   - 100% pure Conv + BN + ReLU6 + Hardsigmoid + Pool + Linear -> clean static INT8.
+   - When `local_mil_decoupled=True` (v3 default), PatchMILHead taps pure RepCDC
+     features after Stage 2[1] (strict 51x51 local RF, zero upstream global SE),
+     aggregating via `0.5 * GlobalMaxPool + 0.5 * GlobalAvgPool` to catch partial
+     cutout masks (01_e_s / 02_e_b) without global 3D curvature interference.
+   - 100% pure Conv + BN + ReLU6 + Hardsigmoid + Pool + Linear -> clean static INT8
+     (with tiny final 14-node logits/fusion head kept in FP32 to prevent tail ties).
 """
 
 from __future__ import annotations
@@ -239,7 +241,7 @@ class PatchMILHead(nn.Module):
 
 
 class IRCompactMILNet(nn.Module):
-    """Compact pure-CNN IR FAS backbone with active 8x8 Patch-MIL head.
+    """Compact pure-CNN IR FAS backbone with active 16x16 Patch-MIL head.
 
     Label convention:
         - logits[:, 0] : Real (Bona Fide)

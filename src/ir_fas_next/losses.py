@@ -10,7 +10,7 @@ import torch.nn.functional as F
 
 
 class IRCompactLoss(nn.Module):
-    """Joint Classification + 8x8 Patch & Bag MIL BCE loss."""
+    """Joint Classification + Masked 16x16 Patch & Bag MIL BCE loss."""
 
     def __init__(
         self,
