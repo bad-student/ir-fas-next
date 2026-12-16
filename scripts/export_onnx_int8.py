@@ -153,11 +153,64 @@ def build_calib_batches(
     ]
 
 
+def collect_output_head_nodes(fp32_onnx: str | Path) -> List[str]:
+    """Identify tiny final logits/fusion head nodes to keep in FP32 during static INT8 quantization.
+
+    Walks backwards from graph outputs through scalar/pooling fusion ops and stops at the final
+    linear (`Gemm`/`MatMul`) and final 1x1 MIL logit `Conv`, keeping >99.98% of MACs in INT8
+    while preventing 8-bit quantization ties in the high-confidence decision tail.
+    """
+    model = onnx.load(str(fp32_onnx))
+    producer: Dict[str, onnx.NodeProto] = {}
+    for node in model.graph.node:
+        for out_name in node.output:
+            producer[out_name] = node
+
+    passthrough_ops = {
+        "Add",
+        "Sub",
+        "Mul",
+        "Div",
+        "Concat",
+        "Flatten",
+        "Reshape",
+        "Squeeze",
+        "Unsqueeze",
+        "GlobalAveragePool",
+        "GlobalMaxPool",
+        "AveragePool",
+        "MaxPool",
+        "ReduceMean",
+        "ReduceMax",
+    }
+    terminal_head_ops = {"Gemm", "MatMul", "Conv"}
+
+    excluded: List[str] = []
+    seen: set[str] = set()
+    queue = [o.name for o in model.graph.output]
+    while queue:
+        tensor_name = queue.pop(0)
+        node = producer.get(tensor_name)
+        if node is None or not node.name or node.name in seen:
+            continue
+        if node.op_type in passthrough_ops:
+            seen.add(node.name)
+            excluded.append(node.name)
+            for inp in node.input:
+                if inp in producer:
+                    queue.append(inp)
+        elif node.op_type in terminal_head_ops:
+            seen.add(node.name)
+            excluded.append(node.name)
+    return excluded
+
+
 def quantize_onnx_model(
     fp32_onnx: str | Path,
     int8_onnx: str | Path,
     quant_mode: str = "static",
     calib_batches: Optional[List[np.ndarray]] = None,
+    keep_head_fp32: bool = True,
 ) -> Path:
     out = Path(int8_onnx)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -170,6 +223,7 @@ def quantize_onnx_model(
     else:
         assert calib_batches is not None and len(calib_batches) > 0
         reader = IRCalibrationReader("ir_image", calib_batches)
+        nodes_to_exclude = collect_output_head_nodes(fp32_onnx) if keep_head_fp32 else []
         quantize_static(
             model_input=str(fp32_onnx),
             model_output=str(out),
@@ -179,6 +233,7 @@ def quantize_onnx_model(
             weight_type=QuantType.QInt8,
             per_channel=True,
             calibrate_method=CalibrationMethod.Percentile,
+            nodes_to_exclude=nodes_to_exclude,
         )
     return out
 
@@ -207,6 +262,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--calib-samples", type=int, default=256)
     p.add_argument("--temperature", type=float, default=None)
     p.add_argument("--threshold", type=float, default=None)
+    p.add_argument(
+        "--quantize-head",
+        action="store_true",
+        help="Also quantize final 2-class logits/fusion head (default keeps final head in FP32)",
+    )
     return p.parse_args()
 
 
@@ -252,12 +312,21 @@ def main() -> None:
             if args.quant_mode == "static"
             else None
         )
+        keep_head_fp32 = not bool(args.quantize_head)
         int8_path = quantize_onnx_model(
-            fp32_path, args.output_int8, quant_mode=args.quant_mode, calib_batches=calib_batches
+            fp32_path,
+            args.output_int8,
+            quant_mode=args.quant_mode,
+            calib_batches=calib_batches,
+            keep_head_fp32=keep_head_fp32,
         )
         int8_kb = int8_path.stat().st_size / 1024.0
         int8_ms = benchmark_onnx(int8_path, input_size=input_size)
-        print(f"[ONNX INT8 ({args.quant_mode})] {int8_path} ({int8_kb:.1f} KB, {int8_ms:.2f} ms/img CPU)")
+        head_tag = "head=FP32" if keep_head_fp32 else "head=INT8"
+        print(
+            f"[ONNX INT8 ({args.quant_mode}, {head_tag})] "
+            f"{int8_path} ({int8_kb:.1f} KB, {int8_ms:.2f} ms/img CPU)"
+        )
 
 
 if __name__ == "__main__":

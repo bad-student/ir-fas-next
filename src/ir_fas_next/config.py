@@ -35,6 +35,7 @@ class IRNextConfig:
     lambda_cls: float = 1.0
     lambda_mil: float = 0.5
     label_smoothing: float = 0.02
+    bce_smoothing: float = 0.05
     spoof_class_weight: float = 1.2
 
     # Calibration & deploy

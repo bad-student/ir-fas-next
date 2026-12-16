@@ -16,10 +16,12 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 sys.path.insert(0, str(PROJECT_ROOT / "scripts"))
 
 from export_onnx_int8 import (
+    collect_output_head_nodes,
     export_fp32_onnx,
     quantize_onnx_model,
     verify_reparameterization,
 )
+from ir_fas_next.config import IRNextConfig
 from ir_fas_next.dataset import _synthesize_partial_cutout
 from ir_fas_next.inference import IRNextONNXEngine
 from ir_fas_next.losses import IRCompactLoss
@@ -149,11 +151,18 @@ class TestIRCompactMILNet(unittest.TestCase):
                 input_size=128,
                 metadata={"input_size": "128", "decision_threshold": "0.5", "use_clahe": "false"},
             )
+            excluded = collect_output_head_nodes(fp32_path)
+            self.assertGreater(len(excluded), 0)
+            self.assertTrue(any("global_cls" in n for n in excluded))
+            self.assertFalse(any("stage3" in n or "stem" in n for n in excluded))
+
             calib = [
                 np.random.uniform(-1.0, 1.0, size=(1, 1, 128, 128)).astype(np.float32)
                 for _ in range(16)
             ]
-            quantize_onnx_model(fp32_path, int8_path, quant_mode="static", calib_batches=calib)
+            quantize_onnx_model(
+                fp32_path, int8_path, quant_mode="static", calib_batches=calib, keep_head_fp32=True
+            )
 
             eng_fp32 = IRNextONNXEngine(fp32_path)
             eng_int8 = IRNextONNXEngine(int8_path)
@@ -168,6 +177,14 @@ class TestIRCompactMILNet(unittest.TestCase):
             self.assertLess(float(np.max(np.abs(pt_prob - fp32_prob))), 1e-4)
             self.assertTrue(np.all(np.isfinite(int8_prob)))
             self.assertTrue(np.all((int8_prob >= 0.0) & (int8_prob <= 1.0)))
+
+    def test_ablation_b_config_and_bce_smoothing(self) -> None:
+        cfg = IRNextConfig.from_json(PROJECT_ROOT / "configs/ablation_b.json")
+        self.assertAlmostEqual(cfg.label_smoothing, 0.002)
+        self.assertAlmostEqual(cfg.bce_smoothing, 0.01)
+        crit = IRCompactLoss(label_smoothing=cfg.label_smoothing, bce_smoothing=cfg.bce_smoothing)
+        self.assertAlmostEqual(crit.label_smoothing, 0.002)
+        self.assertAlmostEqual(crit.bce_smoothing, 0.01)
 
 
 if __name__ == "__main__":

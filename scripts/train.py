@@ -270,6 +270,7 @@ def main() -> None:
         lambda_cls=cfg.lambda_cls,
         lambda_mil=cfg.lambda_mil,
         label_smoothing=cfg.label_smoothing,
+        bce_smoothing=cfg.bce_smoothing,
         spoof_class_weight=cfg.spoof_class_weight,
     ).to(device)
 
