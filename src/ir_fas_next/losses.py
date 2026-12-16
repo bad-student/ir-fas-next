@@ -1,0 +1,75 @@
+"""Clean 2-term loss for IRCompactMILNet: Classification CE + Patch/MIL BCE."""
+
+from __future__ import annotations
+
+from typing import Dict, Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class IRCompactLoss(nn.Module):
+    """Joint Classification + 8x8 Patch & Bag MIL BCE loss."""
+
+    def __init__(
+        self,
+        lambda_cls: float = 1.0,
+        lambda_mil: float = 0.5,
+        label_smoothing: float = 0.02,
+        spoof_class_weight: float = 1.2,
+    ) -> None:
+        super().__init__()
+        self.lambda_cls = float(lambda_cls)
+        self.lambda_mil = float(lambda_mil)
+        self.label_smoothing = float(label_smoothing)
+        self.register_buffer(
+            "class_weights",
+            torch.tensor([1.0, float(spoof_class_weight)], dtype=torch.float32),
+        )
+        self.bce = nn.BCEWithLogitsLoss()
+
+    def forward(
+        self,
+        outputs: Dict[str, torch.Tensor],
+        labels: torch.Tensor,
+        patch_spoof_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        logits = outputs["logits"]
+        loss_cls = F.cross_entropy(
+            logits,
+            labels,
+            weight=self.class_weights,
+            label_smoothing=self.label_smoothing,
+        )
+        total = self.lambda_cls * loss_cls
+
+        loss_patch_val = 0.0
+        loss_bag_val = 0.0
+        if self.lambda_mil > 0.0:
+            mil_loss = logits.new_tensor(0.0)
+            patch_map = outputs.get("patch_spoof_map")
+            if patch_map is not None and patch_spoof_mask is not None:
+                target_mask = patch_spoof_mask
+                if patch_map.shape[-2:] != target_mask.shape[-2:]:
+                    target_mask = F.interpolate(
+                        target_mask, size=patch_map.shape[-2:], mode="nearest"
+                    )
+                lp = self.bce(patch_map, target_mask)
+                mil_loss = mil_loss + 0.5 * lp
+                loss_patch_val = float(lp.detach().item())
+
+            bag_logit = outputs.get("bag_spoof_logit")
+            if bag_logit is not None:
+                lb = self.bce(bag_logit, labels.float().unsqueeze(1))
+                mil_loss = mil_loss + 0.5 * lb
+                loss_bag_val = float(lb.detach().item())
+
+            total = total + self.lambda_mil * mil_loss
+
+        return total, {
+            "loss_total": float(total.detach().item()),
+            "loss_cls": float(loss_cls.detach().item()),
+            "loss_patch": loss_patch_val,
+            "loss_bag": loss_bag_val,
+        }

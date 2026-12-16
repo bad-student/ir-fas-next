@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ir-fas-next"
+version = "0.1.0"
+description = "Next-generation edge-lightweight single-modal IR Face Anti-Spoofing (IRSpecGeoNet)"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "torch>=2.0.0",
+    "torchvision>=0.15.0",
+    "numpy>=1.23.0",
+    "opencv-python>=4.7.0",
+    "scikit-learn>=1.2.0",
+    "onnx>=1.14.0",
+    "onnxruntime>=1.15.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
