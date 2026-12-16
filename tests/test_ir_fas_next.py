@@ -75,11 +75,53 @@ class TestIRCompactMILNet(unittest.TestCase):
         rng = random.Random(42)
         spoof = np.full((128, 128), 180, dtype=np.uint8)
         real = np.full((128, 128), 110, dtype=np.uint8)
-        comp, patch_mask = _synthesize_partial_cutout(spoof, real, rng, patch_grid=16)
+        comp, patch_mask = _synthesize_partial_cutout(spoof, real, rng, patch_grid=16, is_spoof=True)
         self.assertEqual(comp.shape, (128, 128))
         self.assertEqual(patch_mask.shape, (16, 16))
         self.assertGreater(float(patch_mask.sum()), 0.0)
         self.assertLess(float(patch_mask.sum()), 256.0)
+
+        # Symmetric Real-on-Real eye blending must keep patch_mask all zeros
+        comp_r, patch_mask_r = _synthesize_partial_cutout(real, real, rng, patch_grid=16, is_spoof=False)
+        self.assertEqual(comp_r.shape, (128, 128))
+        self.assertEqual(float(patch_mask_r.sum()), 0.0)
+
+    def test_masked_patch_loss_ignores_invalid_patches(self) -> None:
+        criterion = IRCompactLoss()
+        logits = torch.randn(4, 2, requires_grad=True)
+        patch_map = torch.randn(4, 1, 16, 16, requires_grad=True)
+        bag_logit = torch.randn(4, 1, requires_grad=True)
+        labels = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+        patch_mask = torch.ones(4, 1, 16, 16)
+        # Mask out samples 1 and 3 completely (simulating pre-cutout 04/05/06)
+        patch_valid = torch.zeros(4, 1, 16, 16)
+        patch_valid[0, :, 4:12, 4:12] = 1.0
+        patch_valid[2, :, 4:12, 4:12] = 1.0
+
+        loss, stats = criterion(
+            {"logits": logits, "patch_spoof_map": patch_map, "bag_spoof_logit": bag_logit},
+            labels,
+            patch_spoof_mask=patch_mask,
+            patch_valid_mask=patch_valid,
+        )
+        self.assertTrue(torch.isfinite(loss))
+        self.assertGreater(stats["loss_patch"], 0.0)
+        loss.backward()
+        # Masked-out samples and background corners must receive exact zero gradient
+        self.assertEqual(float(patch_map.grad[1].abs().max().item()), 0.0)
+        self.assertEqual(float(patch_map.grad[3].abs().max().item()), 0.0)
+        self.assertEqual(float(patch_map.grad[0, :, 0, 0].abs().item()), 0.0)
+        self.assertGreater(float(patch_map.grad[0, :, 8, 8].abs().item()), 0.0)
+
+        # Edge case: all-zero valid mask in batch should remain finite without NaN
+        loss_zero, stats_zero = criterion(
+            {"logits": logits.detach(), "patch_spoof_map": patch_map.detach(), "bag_spoof_logit": bag_logit.detach()},
+            labels,
+            patch_spoof_mask=patch_mask,
+            patch_valid_mask=torch.zeros_like(patch_valid),
+        )
+        self.assertTrue(torch.isfinite(loss_zero))
+        self.assertEqual(stats_zero["loss_patch"], 0.0)
 
     def test_iso_metrics_with_domains(self) -> None:
         y = np.array([0, 0, 0, 0, 1, 1, 1, 1])

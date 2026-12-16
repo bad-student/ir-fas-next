@@ -42,6 +42,7 @@ class IRCompactLoss(nn.Module):
         outputs: Dict[str, torch.Tensor],
         labels: torch.Tensor,
         patch_spoof_mask: Optional[torch.Tensor] = None,
+        patch_valid_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         logits = outputs["logits"]
         loss_cls = F.cross_entropy(
@@ -63,7 +64,24 @@ class IRCompactLoss(nn.Module):
                     target_mask = F.interpolate(
                         target_mask, size=patch_map.shape[-2:], mode="nearest"
                     )
-                lp = self.bce(patch_map, self._smooth_bce_target(target_mask))
+                smooth_target = self._smooth_bce_target(target_mask)
+                if patch_valid_mask is not None:
+                    valid_mask = patch_valid_mask
+                    if patch_map.shape[-2:] != valid_mask.shape[-2:]:
+                        valid_mask = F.interpolate(
+                            valid_mask, size=patch_map.shape[-2:], mode="nearest"
+                        )
+                    valid_mask = valid_mask.to(dtype=patch_map.dtype)
+                    valid_sum = valid_mask.sum()
+                    if float(valid_sum.detach().item()) > 1e-6:
+                        bce_map = F.binary_cross_entropy_with_logits(
+                            patch_map, smooth_target, reduction="none"
+                        )
+                        lp = (bce_map * valid_mask).sum() / valid_sum
+                    else:
+                        lp = logits.new_tensor(0.0)
+                else:
+                    lp = self.bce(patch_map, smooth_target)
                 mil_loss = mil_loss + 0.5 * lp
                 loss_patch_val = float(lp.detach().item())
 

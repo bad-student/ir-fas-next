@@ -213,6 +213,8 @@ def main() -> None:
             p_geom_aug=cfg.p_geom_aug,
             p_surf_border_mask=cfg.p_surf_border_mask,
             p_cutout_synth=cfg.p_cutout_synth,
+            p_real_self_blend=cfg.p_real_self_blend,
+            p_lowres_aug=cfg.p_lowres_aug,
         )
         val_ds = IRNextDataset(
             val_samples,
@@ -306,6 +308,9 @@ def main() -> None:
             imgs = batch["image"].to(device, non_blocking=True)
             labels = batch["label"].to(device, non_blocking=True)
             patch_mask = batch["patch_mask"].to(device, non_blocking=True)
+            patch_valid = batch.get("patch_valid")
+            if patch_valid is not None:
+                patch_valid = patch_valid.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             autocast_ctx = (
@@ -315,7 +320,12 @@ def main() -> None:
             )
             with autocast_ctx:
                 outputs = model(imgs, return_details=True)
-                loss, stats = criterion(outputs, labels, patch_spoof_mask=patch_mask)
+                loss, stats = criterion(
+                    outputs,
+                    labels,
+                    patch_spoof_mask=patch_mask,
+                    patch_valid_mask=patch_valid,
+                )
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)

@@ -47,6 +47,8 @@ class IRNextConfig:
     p_geom_aug: float = 0.50
     p_surf_border_mask: float = 0.30
     p_cutout_synth: float = 0.25
+    p_real_self_blend: float = 0.0
+    p_lowres_aug: float = 0.0
 
     seed: int = 42
 
