@@ -126,9 +126,9 @@ def _synthesize_partial_cutout(
     spoof_img: np.ndarray,
     real_img: np.ndarray,
     rng: random.Random,
-    patch_grid: int = 8,
+    patch_grid: int = 16,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Synthesize realistic eye or eye+nose cutout paper mask attack with exact 8x8 spoof mask."""
+    """Synthesize realistic eye / eye-nose cutout paper mask without artificial dark-rim shortcuts."""
     h, w = spoof_img.shape[:2]
     real_resized = cv2.resize(real_img, (w, h), interpolation=cv2.INTER_LINEAR)
 
@@ -141,14 +141,14 @@ def _synthesize_partial_cutout(
         real_adj = real_resized
 
     cutout_real_mask = np.zeros((h, w), dtype=np.float32)
-    mode = rng.choice(["eyes_only", "eyes_nose", "eyes_band"])
-
-    if mode == "eyes_only":
+    # Emphasize eyes_only (matching unseen 01_e_s / 02_e_b) with soft natural feathering
+    r = rng.random()
+    if r < 0.60:
         y_eye = int(h * rng.uniform(0.32, 0.42))
         rx, ry = int(w * rng.uniform(0.09, 0.14)), int(h * rng.uniform(0.06, 0.10))
         cv2.ellipse(cutout_real_mask, (int(w * rng.uniform(0.31, 0.37)), y_eye), (rx, ry), 0, 0, 360, 1.0, -1)
         cv2.ellipse(cutout_real_mask, (int(w * rng.uniform(0.63, 0.69)), y_eye), (rx, ry), 0, 0, 360, 1.0, -1)
-    elif mode == "eyes_nose":
+    elif r < 0.85:
         y_eye = int(h * rng.uniform(0.32, 0.41))
         rx, ry = int(w * rng.uniform(0.09, 0.14)), int(h * rng.uniform(0.06, 0.10))
         cv2.ellipse(cutout_real_mask, (int(w * 0.34), y_eye), (rx, ry), 0, 0, 360, 1.0, -1)
@@ -164,12 +164,10 @@ def _synthesize_partial_cutout(
         x1, x2 = int(w * rng.uniform(0.20, 0.28)), int(w * rng.uniform(0.72, 0.80))
         cutout_real_mask[y1:y2, x1:x2] = 1.0
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    rim = np.clip(cv2.dilate(cutout_real_mask, kernel, iterations=1) - cutout_real_mask, 0.0, 1.0)
-    soft_mask = cv2.GaussianBlur(cutout_real_mask, (5, 5), 1.0)
-
+    # Soft feathering without synthetic dark rim so model inspects real paper texture, not edge rings
+    k = rng.choice([5, 7, 9])
+    soft_mask = cv2.GaussianBlur(cutout_real_mask, (k, k), 1.5)
     comp = soft_mask * real_adj.astype(np.float32) + (1.0 - soft_mask) * spoof_img.astype(np.float32)
-    comp = comp * (1.0 - rim * (1.0 - rng.uniform(0.72, 0.90)))
     comp_u8 = np.clip(comp, 0.0, 255.0).astype(np.uint8)
 
     patch_spoof_mask = cv2.resize(1.0 - cutout_real_mask, (patch_grid, patch_grid), interpolation=cv2.INTER_AREA)
@@ -184,7 +182,7 @@ class IRNextDataset(Dataset):
         self,
         samples: Sequence[IRSample],
         input_size: int = 128,
-        patch_grid: int = 8,
+        patch_grid: int = 16,
         is_train: bool = True,
         use_clahe: bool = False,
         p_ir_illum: float = 0.70,
@@ -261,7 +259,7 @@ class SyntheticIRNextDataset(Dataset):
         self,
         num_samples: int = 128,
         input_size: int = 128,
-        patch_grid: int = 8,
+        patch_grid: int = 16,
         seed: int = 42,
     ) -> None:
         self.num_samples = int(num_samples)

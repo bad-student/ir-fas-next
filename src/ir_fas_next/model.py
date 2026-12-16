@@ -204,13 +204,18 @@ class InvertedResidualBlock(nn.Module):
 
 
 class PatchMILHead(nn.Module):
-    """Active-at-inference 8x8 Patch-Level MIL spoof detector.
+    """Active-at-inference 16x16 local Patch-Level MIL spoof detector on Stage 2.
 
-    Predicts per-patch spoof logits S [B, 1, 8, 8] (>0 = spoof) and pools via:
-        bag_spoof = mil_max_weight * GlobalMaxPool(S) + (1 - mil_max_weight) * GlobalAvgPool(S)
+    At 16x16 resolution, each spatial cell has a genuinely local receptive field
+    (skin patch vs paper patch) rather than global face identity.
     """
 
-    def __init__(self, in_channels: int, mil_max_weight: float = 0.6) -> None:
+    def __init__(
+        self,
+        in_channels: int,
+        mil_max_weight: float = 0.5,
+        dropout_prob: float = 0.25,
+    ) -> None:
         super().__init__()
         if not (0.0 <= mil_max_weight <= 1.0):
             raise ValueError(f"mil_max_weight must be in [0, 1], got {mil_max_weight}")
@@ -219,13 +224,14 @@ class PatchMILHead(nn.Module):
             nn.Conv2d(in_channels, 64, kernel_size=1, bias=False),
             nn.BatchNorm2d(64),
             nn.ReLU6(inplace=True),
+            nn.Dropout2d(p=dropout_prob),
             nn.Conv2d(64, 1, kernel_size=1, bias=True),
         )
         self.gmp = nn.AdaptiveMaxPool2d(1)
         self.gap = nn.AdaptiveAvgPool2d(1)
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        patch_map = self.net(x)  # [B, 1, 8, 8]
+        patch_map = self.net(x)  # [B, 1, 16, 16]
         s_max = self.gmp(patch_map).flatten(1)
         s_avg = self.gap(patch_map).flatten(1)
         bag_logit = self.mil_max_weight * s_max + (1.0 - self.mil_max_weight) * s_avg
@@ -313,8 +319,10 @@ class IRCompactMILNet(nn.Module):
         self.dropout = nn.Dropout(p=dropout_prob)
         self.global_cls = nn.Linear(c_s3 * 2, num_classes, bias=True)
 
-        # Branch B: Active-at-Inference 8x8 Patch-MIL Head
-        self.patch_mil_head = PatchMILHead(in_channels=c_s3, mil_max_weight=mil_max_weight)
+        # Branch B: Active-at-Inference 16x16 Local Patch-MIL Head on Stage 2
+        self.patch_mil_head = PatchMILHead(
+            in_channels=c_s2, mil_max_weight=mil_max_weight, dropout_prob=min(0.3, dropout_prob)
+        )
 
         self._init_weights()
 
@@ -340,15 +348,15 @@ class IRCompactMILNet(nn.Module):
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         x = self.stem(x)
         x = self.mixstyle1(self.stage1(x))
-        x = self.mixstyle2(self.stage2(x))
-        feat = self.stage3(x)  # [B, c_s3, 8, 8]
+        feat_s2 = self.mixstyle2(self.stage2(x))  # [B, c_s2, 16, 16]
+        feat_s3 = self.stage3(feat_s2)            # [B, c_s3, 8, 8]
 
         # Global branch
-        g = torch.cat([self.gap(feat).flatten(1), self.gmp(feat).flatten(1)], dim=1)
+        g = torch.cat([self.gap(feat_s3).flatten(1), self.gmp(feat_s3).flatten(1)], dim=1)
         global_logits = self.global_cls(self.dropout(g))
 
-        # Patch-MIL branch (always active!)
-        patch_map, bag_spoof_logit = self.patch_mil_head(feat)
+        # Local 16x16 Patch-MIL branch (always active!)
+        patch_map, bag_spoof_logit = self.patch_mil_head(feat_s2)
         mil_2cls = torch.cat([-0.5 * bag_spoof_logit, 0.5 * bag_spoof_logit], dim=1)
 
         final_logits = global_logits + self.mil_fusion_weight * mil_2cls

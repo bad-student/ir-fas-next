@@ -184,7 +184,9 @@ def quantize_onnx_model(
 
 
 def benchmark_onnx(onnx_path: str | Path, input_size: int = 128, runs: int = 30) -> float:
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    opts = ort.SessionOptions()
+    opts.log_severity_level = 3
+    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
     inp = np.random.randn(1, 1, input_size, input_size).astype(np.float32)
     for _ in range(5):
         sess.run(None, {"ir_image": inp})

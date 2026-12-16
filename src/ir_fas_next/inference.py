@@ -35,6 +35,7 @@ class IRNextONNXEngine:
         sess_opts = ort.SessionOptions()
         sess_opts.intra_op_num_threads = max(1, int(num_threads))
         sess_opts.inter_op_num_threads = 1
+        sess_opts.log_severity_level = 3
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
         self.session = ort.InferenceSession(

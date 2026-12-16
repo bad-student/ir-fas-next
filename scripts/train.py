@@ -57,23 +57,27 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def build_balanced_sampler(samples: List[IRSample]) -> WeightedRandomSampler:
-    """Domain- and attack-balanced sampler so SURF real & cutout attacks are not drowned out."""
+def build_balanced_sampler(
+    samples: List[IRSample], epoch_samples: Optional[int] = None
+) -> WeightedRandomSampler:
+    """Square-root damped domain/attack sampler to prevent small-bucket memorization."""
     buckets = [f"{s.domain}:{s.label}:{s.attack_type}" for s in samples]
     counts = Counter(buckets)
-    # Give Real samples total weight == Spoof samples total weight, balanced across sub-buckets
-    real_buckets = [b for b in counts if ":0:" in b]
-    spoof_buckets = [b for b in counts if ":1:" in b]
+    # Use 1 / sqrt(count) within real & spoof pools so small SURF buckets are not over-repeated 4x/epoch
+    real_sum = sum(math.sqrt(c) for b, c in counts.items() if ":0:" in b)
+    spoof_sum = sum(math.sqrt(c) for b, c in counts.items() if ":1:" in b)
     weights = []
     for b in buckets:
+        c = counts[b]
         if ":0:" in b:
-            w = 0.5 / (max(1, len(real_buckets)) * counts[b])
+            w = (0.5 * math.sqrt(c) / max(real_sum, 1.0)) / c
         else:
-            w = 0.5 / (max(1, len(spoof_buckets)) * counts[b])
+            w = (0.5 * math.sqrt(c) / max(spoof_sum, 1.0)) / c
         weights.append(w)
+    num_draw = min(len(samples), int(epoch_samples)) if epoch_samples else len(samples)
     return WeightedRandomSampler(
         weights=torch.as_tensor(weights, dtype=torch.double),
-        num_samples=len(samples),
+        num_samples=num_draw,
         replacement=True,
     )
 
@@ -165,6 +169,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--amp", action="store_true")
     p.add_argument("--balanced-sampler", action="store_true")
+    p.add_argument("--epoch-samples", type=int, default=120000, help="Max samples per epoch when using balanced sampler")
     p.add_argument("--dry-run", action="store_true", help="Fast synthetic smoke test")
     return p.parse_args()
 
@@ -215,7 +220,11 @@ def main() -> None:
             is_train=False,
             use_clahe=cfg.use_clahe,
         )
-        train_sampler = build_balanced_sampler(train_samples) if args.balanced_sampler else None
+        train_sampler = (
+            build_balanced_sampler(train_samples, epoch_samples=args.epoch_samples)
+            if args.balanced_sampler
+            else None
+        )
         workers = args.num_workers
 
     train_loader = DataLoader(

@@ -17,17 +17,25 @@ class IRCompactLoss(nn.Module):
         lambda_cls: float = 1.0,
         lambda_mil: float = 0.5,
         label_smoothing: float = 0.02,
+        bce_smoothing: float = 0.05,
         spoof_class_weight: float = 1.2,
     ) -> None:
         super().__init__()
         self.lambda_cls = float(lambda_cls)
         self.lambda_mil = float(lambda_mil)
         self.label_smoothing = float(label_smoothing)
+        self.bce_smoothing = float(bce_smoothing)
         self.register_buffer(
             "class_weights",
             torch.tensor([1.0, float(spoof_class_weight)], dtype=torch.float32),
         )
         self.bce = nn.BCEWithLogitsLoss()
+
+    def _smooth_bce_target(self, target: torch.Tensor) -> torch.Tensor:
+        if self.bce_smoothing <= 0.0:
+            return target
+        eps = self.bce_smoothing
+        return target * (1.0 - eps) + 0.5 * eps
 
     def forward(
         self,
@@ -55,13 +63,13 @@ class IRCompactLoss(nn.Module):
                     target_mask = F.interpolate(
                         target_mask, size=patch_map.shape[-2:], mode="nearest"
                     )
-                lp = self.bce(patch_map, target_mask)
+                lp = self.bce(patch_map, self._smooth_bce_target(target_mask))
                 mil_loss = mil_loss + 0.5 * lp
                 loss_patch_val = float(lp.detach().item())
 
             bag_logit = outputs.get("bag_spoof_logit")
             if bag_logit is not None:
-                lb = self.bce(bag_logit, labels.float().unsqueeze(1))
+                lb = self.bce(bag_logit, self._smooth_bce_target(labels.float().unsqueeze(1)))
                 mil_loss = mil_loss + 0.5 * lb
                 loss_bag_val = float(lb.detach().item())
 

@@ -35,7 +35,7 @@ class TestIRCompactMILNet(unittest.TestCase):
         out = model(x)
         self.assertIsInstance(out, dict)
         self.assertEqual(tuple(out["logits"].shape), (4, 2))
-        self.assertEqual(tuple(out["patch_spoof_map"].shape), (4, 1, 8, 8))
+        self.assertEqual(tuple(out["patch_spoof_map"].shape), (4, 1, 16, 16))
         self.assertEqual(tuple(out["bag_spoof_logit"].shape), (4, 1))
 
         deploy = model.get_deploy_model()
@@ -62,7 +62,7 @@ class TestIRCompactMILNet(unittest.TestCase):
         criterion = IRCompactLoss()
         x = torch.randn(6, 1, 128, 128)
         labels = torch.tensor([0, 1, 0, 1, 0, 1], dtype=torch.long)
-        patch_mask = torch.randint(0, 2, (6, 1, 8, 8)).float()
+        patch_mask = torch.randint(0, 2, (6, 1, 16, 16)).float()
 
         outputs = model(x, return_details=True)
         loss, stats = criterion(outputs, labels, patch_spoof_mask=patch_mask)
@@ -75,11 +75,11 @@ class TestIRCompactMILNet(unittest.TestCase):
         rng = random.Random(42)
         spoof = np.full((128, 128), 180, dtype=np.uint8)
         real = np.full((128, 128), 110, dtype=np.uint8)
-        comp, patch_mask = _synthesize_partial_cutout(spoof, real, rng, patch_grid=8)
+        comp, patch_mask = _synthesize_partial_cutout(spoof, real, rng, patch_grid=16)
         self.assertEqual(comp.shape, (128, 128))
-        self.assertEqual(patch_mask.shape, (8, 8))
+        self.assertEqual(patch_mask.shape, (16, 16))
         self.assertGreater(float(patch_mask.sum()), 0.0)
-        self.assertLess(float(patch_mask.sum()), 64.0)
+        self.assertLess(float(patch_mask.sum()), 256.0)
 
     def test_iso_metrics_with_domains(self) -> None:
         y = np.array([0, 0, 0, 0, 1, 1, 1, 1])
