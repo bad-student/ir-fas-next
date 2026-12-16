@@ -31,12 +31,11 @@ class IRNextConfig:
     weight_decay: float = 1e-3
     ema_decay: float = 0.996
 
-    # Losses (clean 2-term objective + hard-spoof tail penalty)
+    # Losses (clean 2-term objective)
     lambda_cls: float = 1.0
     lambda_mil: float = 0.5
     label_smoothing: float = 0.02
     spoof_class_weight: float = 1.2
-    hard_spoof_alpha: float = 3.0
 
     # Calibration & deploy
     temperature: float = 1.0
