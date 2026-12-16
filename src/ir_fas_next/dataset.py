@@ -167,7 +167,17 @@ def _synthesize_partial_cutout(
     # Soft feathering without synthetic dark rim so model inspects real paper texture, not edge rings
     k = rng.choice([5, 7, 9])
     soft_mask = cv2.GaussianBlur(cutout_real_mask, (k, k), 1.5)
-    comp = soft_mask * real_adj.astype(np.float32) + (1.0 - soft_mask) * spoof_img.astype(np.float32)
+
+    # 50% of synthesized cutouts simulate bent/curved paper shading (targeting 02_e_b)
+    paper_base = spoof_img.astype(np.float32)
+    if rng.random() < 0.50:
+        xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)
+        center_shift = rng.uniform(-0.25, 0.25)
+        curve_strength = rng.uniform(0.18, 0.42)
+        cyl_shade = np.clip(1.0 - curve_strength * ((xx - center_shift) ** 2), 0.45, 1.15)
+        paper_base = np.clip(paper_base * cyl_shade[np.newaxis, :], 0.0, 255.0)
+
+    comp = soft_mask * real_adj.astype(np.float32) + (1.0 - soft_mask) * paper_base
     comp_u8 = np.clip(comp, 0.0, 255.0).astype(np.uint8)
 
     patch_spoof_mask = cv2.resize(1.0 - cutout_real_mask, (patch_grid, patch_grid), interpolation=cv2.INTER_AREA)

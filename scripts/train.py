@@ -269,6 +269,7 @@ def main() -> None:
         lambda_mil=cfg.lambda_mil,
         label_smoothing=cfg.label_smoothing,
         spoof_class_weight=cfg.spoof_class_weight,
+        hard_spoof_alpha=cfg.hard_spoof_alpha,
     ).to(device)
 
     optimizer = torch.optim.AdamW(

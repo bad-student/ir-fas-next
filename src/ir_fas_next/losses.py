@@ -19,12 +19,14 @@ class IRCompactLoss(nn.Module):
         label_smoothing: float = 0.02,
         bce_smoothing: float = 0.05,
         spoof_class_weight: float = 1.2,
+        hard_spoof_alpha: float = 3.0,
     ) -> None:
         super().__init__()
         self.lambda_cls = float(lambda_cls)
         self.lambda_mil = float(lambda_mil)
         self.label_smoothing = float(label_smoothing)
         self.bce_smoothing = float(bce_smoothing)
+        self.hard_spoof_alpha = float(hard_spoof_alpha)
         self.register_buffer(
             "class_weights",
             torch.tensor([1.0, float(spoof_class_weight)], dtype=torch.float32),
@@ -44,12 +46,22 @@ class IRCompactLoss(nn.Module):
         patch_spoof_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         logits = outputs["logits"]
-        loss_cls = F.cross_entropy(
+        ce_per_sample = F.cross_entropy(
             logits,
             labels,
             weight=self.class_weights,
             label_smoothing=self.label_smoothing,
+            reduction="none",
         )
+        if self.hard_spoof_alpha > 0.0:
+            # Upweight spoof samples falsely receiving high P(Real) to crush FAR=1e-3 tail
+            with torch.no_grad():
+                p_real = F.softmax(logits, dim=1)[:, 0]
+                is_spoof = (labels == 1).to(dtype=logits.dtype)
+                sample_w = 1.0 + self.hard_spoof_alpha * is_spoof * (p_real ** 2)
+            loss_cls = (ce_per_sample * sample_w).mean()
+        else:
+            loss_cls = ce_per_sample.mean()
         total = self.lambda_cls * loss_cls
 
         loss_patch_val = 0.0

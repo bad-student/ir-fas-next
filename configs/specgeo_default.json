@@ -20,6 +20,7 @@
   "lambda_mil": 0.5,
   "label_smoothing": 0.02,
   "spoof_class_weight": 1.2,
+  "hard_spoof_alpha": 3.0,
   "temperature": 1.0,
   "decision_threshold": 0.5,
   "use_clahe": false,
