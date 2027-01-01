@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import inspect
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -31,6 +32,7 @@ from onnxruntime.quantization import (
     quantize_dynamic,
     quantize_static,
 )
+from onnxruntime.quantization.shape_inference import quant_pre_process
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT / "src") not in sys.path:
@@ -94,18 +96,20 @@ def export_fp32_onnx(
     output_path: str | Path,
     input_size: int = 128,
     metadata: Optional[Dict[str, str]] = None,
+    static_shape: bool = False,
 ) -> Path:
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     dummy = torch.randn(1, deploy_model.num_channels, input_size, input_size)
 
-    export_kwargs = dict(
+    export_kwargs: Dict[str, object] = dict(
         input_names=["ir_image"],
         output_names=["logits"],
-        dynamic_axes={"ir_image": {0: "batch"}, "logits": {0: "batch"}},
         opset_version=17,
         do_constant_folding=True,
     )
+    if not static_shape:
+        export_kwargs["dynamic_axes"] = {"ir_image": {0: "batch"}, "logits": {0: "batch"}}
     if "dynamo" in inspect.signature(torch.onnx.export).parameters:
         export_kwargs["dynamo"] = False
 
@@ -158,6 +162,23 @@ def collect_final_fc_nodes(fp32_onnx: str | Path) -> List[str]:
     ]
 
 
+def _copy_metadata_if_missing(src_onnx: str | Path, dst_onnx: str | Path) -> None:
+    src = onnx.load(str(src_onnx))
+    if not src.metadata_props:
+        return
+    dst = onnx.load(str(dst_onnx))
+    existing = {p.key for p in dst.metadata_props}
+    changed = False
+    for p in src.metadata_props:
+        if p.key not in existing:
+            entry = dst.metadata_props.add()
+            entry.key = p.key
+            entry.value = p.value
+            changed = True
+    if changed:
+        onnx.save(dst, str(dst_onnx))
+
+
 def quantize_onnx_model(
     fp32_onnx: str | Path,
     int8_onnx: str | Path,
@@ -167,27 +188,32 @@ def quantize_onnx_model(
 ) -> Path:
     out = Path(int8_onnx)
     out.parent.mkdir(parents=True, exist_ok=True)
-    if quant_mode == "dynamic":
-        quantize_dynamic(
-            model_input=str(fp32_onnx),
-            model_output=str(out),
-            weight_type=QuantType.QUInt8,
-        )
-    else:
-        assert calib_batches is not None and len(calib_batches) > 0
-        reader = IRCalibrationReader("ir_image", calib_batches)
-        nodes_to_exclude = collect_final_fc_nodes(fp32_onnx) if keep_head_fp32 else []
-        quantize_static(
-            model_input=str(fp32_onnx),
-            model_output=str(out),
-            calibration_data_reader=reader,
-            quant_format=QuantFormat.QDQ,
-            activation_type=QuantType.QUInt8,
-            weight_type=QuantType.QInt8,
-            per_channel=True,
-            calibrate_method=CalibrationMethod.Percentile,
-            nodes_to_exclude=nodes_to_exclude,
-        )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        prep_path = str(Path(tmpdir) / "prep_fp32.onnx")
+        quant_pre_process(str(fp32_onnx), prep_path, skip_symbolic_shape=False)
+
+        if quant_mode == "dynamic":
+            quantize_dynamic(
+                model_input=prep_path,
+                model_output=str(out),
+                weight_type=QuantType.QUInt8,
+            )
+        else:
+            assert calib_batches is not None and len(calib_batches) > 0
+            reader = IRCalibrationReader("ir_image", calib_batches)
+            nodes_to_exclude = collect_final_fc_nodes(prep_path) if keep_head_fp32 else []
+            quantize_static(
+                model_input=prep_path,
+                model_output=str(out),
+                calibration_data_reader=reader,
+                quant_format=QuantFormat.QDQ,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                per_channel=True,
+                calibrate_method=CalibrationMethod.Percentile,
+                nodes_to_exclude=nodes_to_exclude,
+            )
+    _copy_metadata_if_missing(fp32_onnx, out)
     return out
 
 
@@ -215,6 +241,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--calib-samples", type=int, default=256)
     p.add_argument("--threshold", type=float, default=None)
     p.add_argument("--quantize-head", action="store_true", help="Also quantize final Linear head")
+    p.add_argument("--static-shape", action="store_true", help="Export fixed [1,1,H,W] shape for edge NPUs (e.g. RKNN)")
     return p.parse_args()
 
 
@@ -239,7 +266,13 @@ def main() -> None:
         "input_size": str(input_size),
         "decision_threshold": f"{thresh:.6f}",
     }
-    fp32_path = export_fp32_onnx(deploy_model, args.output_onnx, input_size=input_size, metadata=meta)
+    fp32_path = export_fp32_onnx(
+        deploy_model,
+        args.output_onnx,
+        input_size=input_size,
+        metadata=meta,
+        static_shape=args.static_shape,
+    )
     fp32_kb = fp32_path.stat().st_size / 1024.0
     fp32_ms = benchmark_onnx(fp32_path, input_size=input_size)
     print(f"[ONNX FP32] {fp32_path} ({fp32_kb:.1f} KB, {fp32_ms:.2f} ms/img CPU)")

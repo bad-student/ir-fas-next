@@ -4,9 +4,9 @@ Usage:
     python scripts/evaluate.py \
         --data-root ./datasets \
         --protocol ./protocols/stage_a_final_test.txt \
-        --onnx-fp32 ./models/ir_specgeo_fp32.onnx \
-        --onnx-int8 ./models/ir_specgeo_int8.onnx \
-        --output-json ./output/specgeo_v1/eval_final_test.json
+        --onnx-fp32 ./output/exp_cdc06/model_fp32.onnx \
+        --onnx-int8 ./output/exp_cdc06/model_int8.onnx \
+        --output-json ./output/exp_cdc06/eval_final_test.json
 """
 
 from __future__ import annotations

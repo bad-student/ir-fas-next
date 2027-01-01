@@ -20,6 +20,7 @@ class IRSample:
     label: int  # 0 = Real (Bona Fide), 1 = Spoof (Attack)
     attack_type: str = "real"
     domain: str = "CeFA"
+    rel_path: str = ""
 
 
 def infer_domain(path_str: str) -> str:
@@ -53,6 +54,7 @@ def load_unified_protocol(
                     label=label,
                     attack_type=attack_type,
                     domain=infer_domain(rel),
+                    rel_path=rel,
                 )
             )
     return samples
@@ -62,15 +64,15 @@ def read_ir_grayscale(path: str) -> Optional[np.ndarray]:
     return cv2.imread(path, cv2.IMREAD_GRAYSCALE)
 
 
-def _apply_basic_geom_aug(img: np.ndarray, rng: random.Random) -> np.ndarray:
+def _apply_basic_geom_aug(img: np.ndarray) -> np.ndarray:
     h, w = img.shape[:2]
-    if rng.random() < 0.5:
+    if random.random() < 0.5:
         img = cv2.flip(img, 1)
-    if rng.random() < 0.5:
-        angle = rng.uniform(-10.0, 10.0)
-        scale = rng.uniform(0.92, 1.08)
-        tx = rng.uniform(-0.05, 0.05) * w
-        ty = rng.uniform(-0.05, 0.05) * h
+    if random.random() < 0.5:
+        angle = random.uniform(-10.0, 10.0)
+        scale = random.uniform(0.92, 1.08)
+        tx = random.uniform(-0.05, 0.05) * w
+        ty = random.uniform(-0.05, 0.05) * h
         M = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), angle, scale)
         M[0, 2] += tx
         M[1, 2] += ty
@@ -108,9 +110,8 @@ class IRNextDataset(Dataset):
             img = cv2.resize(img, (self.input_size, self.input_size), interpolation=interp)
 
         if self.is_train and self.p_geom_aug > 0.0:
-            rng = random.Random()
-            if rng.random() < self.p_geom_aug:
-                img = _apply_basic_geom_aug(img, rng)
+            if random.random() < self.p_geom_aug:
+                img = _apply_basic_geom_aug(img)
 
         arr = (img.astype(np.float32) / 255.0 - 0.5) / 0.5  # [-1, 1]
         return {

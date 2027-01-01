@@ -24,7 +24,7 @@ import sys
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import numpy as np
 import torch
@@ -54,17 +54,27 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _worker_init_fn(worker_id: int) -> None:
+    worker_seed = torch.initial_seed() % (2**32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+
+
 def build_balanced_sampler(
-    samples: List[IRSample], epoch_samples: Optional[int] = None
+    samples: List[IRSample],
+    epoch_samples: Optional[int] = None,
+    seed: int = 42,
 ) -> WeightedRandomSampler:
     """Simple class-balanced sampler (50% Real / 50% Spoof per epoch)."""
     counts = Counter(s.label for s in samples)
     weights = [0.5 / max(counts[s.label], 1) for s in samples]
     num_draw = min(len(samples), int(epoch_samples)) if epoch_samples else len(samples)
+    gen = torch.Generator().manual_seed(int(seed))
     return WeightedRandomSampler(
         weights=torch.as_tensor(weights, dtype=torch.double),
         num_samples=num_draw,
         replacement=True,
+        generator=gen,
     )
 
 
@@ -115,6 +125,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=None)
     p.add_argument("--cdc-theta", type=float, default=None, help="Override cdc_theta (e.g. 0.0 to disable CDC)")
     p.add_argument("--width-mult", type=float, default=None, help="Override width_mult to align MACs")
+    p.add_argument("--seed", type=int, default=None, help="Override random seed")
     p.add_argument("--num-workers", type=int, default=4)
     p.add_argument("--amp", action="store_true")
     p.add_argument("--balanced-sampler", action="store_true")
@@ -138,6 +149,8 @@ def main() -> None:
         cfg.cdc_theta = args.cdc_theta
     if args.width_mult is not None:
         cfg.width_mult = args.width_mult
+    if args.seed is not None:
+        cfg.seed = args.seed
 
     seed_everything(cfg.seed)
     out_dir = Path(args.output_dir)
@@ -163,20 +176,24 @@ def main() -> None:
         )
         val_ds = IRNextDataset(val_samples, input_size=cfg.input_size, is_train=False)
         train_sampler = (
-            build_balanced_sampler(train_samples, epoch_samples=args.epoch_samples)
+            build_balanced_sampler(train_samples, epoch_samples=args.epoch_samples, seed=cfg.seed)
             if args.balanced_sampler
             else None
         )
         workers = args.num_workers
 
+    loader_gen = torch.Generator().manual_seed(cfg.seed)
+    effective_train_len = len(train_sampler) if train_sampler is not None else len(train_ds)
     train_loader = DataLoader(
         train_ds,
         batch_size=cfg.batch_size,
         shuffle=(train_sampler is None),
         sampler=train_sampler,
         num_workers=workers,
+        worker_init_fn=_worker_init_fn if workers > 0 else None,
+        generator=loader_gen,
         pin_memory=(device.type == "cuda"),
-        drop_last=len(train_ds) >= cfg.batch_size,
+        drop_last=effective_train_len >= cfg.batch_size,
     )
     val_loader = DataLoader(
         val_ds,
@@ -215,7 +232,7 @@ def main() -> None:
         else torch.cuda.amp.GradScaler(enabled=use_amp)
     )
 
-    best_eer = float("inf")
+    best_key = (float("inf"), 1.0)  # (val_eer, -val_roc_auc)
     history: List[Dict[str, object]] = []
 
     for epoch in range(cfg.epochs):
@@ -239,6 +256,8 @@ def main() -> None:
                 loss = criterion(logits, labels)
 
             scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
             scaler.step(optimizer)
             scaler.update()
 
@@ -251,11 +270,12 @@ def main() -> None:
         dt = time.perf_counter() - t0
 
         val_eer = float(val_metrics["eer"])
+        val_auc = float(val_metrics["roc_auc"])
         record = {
             "epoch": epoch + 1,
             "lr": float(optimizer.param_groups[0]["lr"]),
             "train_loss": avg_loss,
-            "val_roc_auc": val_metrics["roc_auc"],
+            "val_roc_auc": val_auc,
             "val_eer": val_eer,
             "val_acer": val_metrics["acer"],
             "val_per_domain_bpcer": val_metrics["per_domain_bpcer"],
@@ -264,25 +284,26 @@ def main() -> None:
         history.append(record)
         print(
             f"[Epoch {epoch+1:02d}/{cfg.epochs:02d}] "
-            f"loss={avg_loss:.4f} | AUC={val_metrics['roc_auc']:.4f} "
+            f"loss={avg_loss:.4f} | AUC={val_auc:.4f} "
             f"EER={val_eer:.4f} ACER={val_metrics['acer']:.4f} ({dt:.1f}s)"
         )
 
-        if val_eer < best_eer:
-            best_eer = val_eer
-            cfg_to_save = cfg.to_dict()
-            cfg_to_save["decision_threshold"] = float(val_metrics["eer_threshold"])
+        cur_key = (val_eer, -val_auc)
+        if cur_key < best_key:
+            best_key = cur_key
+            cfg.decision_threshold = float(val_metrics["eer_threshold"])
+            cfg.save_json(out_dir / "resolved_config.json")
             ckpt = {
                 "epoch": epoch + 1,
                 "model_state_dict": model.state_dict(),
-                "config": cfg_to_save,
+                "config": cfg.to_dict(),
                 "val_metrics": val_metrics,
                 "budget": budget,
             }
             torch.save(ckpt, out_dir / "checkpoint_best.pth")
 
     (out_dir / "train_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
-    print(f"[Done] Best val EER={best_eer:.4f} | Saved to {out_dir}")
+    print(f"[Done] Best val EER={best_key[0]:.4f} (AUC={-best_key[1]:.4f}) | Saved to {out_dir}")
 
 
 if __name__ == "__main__":

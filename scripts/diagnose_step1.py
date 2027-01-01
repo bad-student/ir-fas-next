@@ -246,6 +246,7 @@ def collect_bad_cases(
         for s, p in zip(buf_samples, probs.tolist()):
             records.append({
                 "ir_path": s.ir_path,
+                "rel_path": s.rel_path,
                 "label": s.label,
                 "attack_type": s.attack_type,
                 "domain": s.domain,
