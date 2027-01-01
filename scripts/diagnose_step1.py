@@ -45,10 +45,8 @@ def _infer_stage(text: str, op_type: str) -> str:
         return "stage2"
     if "stage3" in low:
         return "stage3"
-    if "/pool/" in low or "/fc/" in low or "fc." in low or "global_cls" in low or op_type in ("Gemm", "GlobalAveragePool"):
+    if "/pool/" in low or "/fc/" in low or "fc." in low or op_type in ("Gemm", "GlobalAveragePool"):
         return "head"
-    if "patch_mil" in low:
-        return "mil_head"
     return "other"
 
 
@@ -150,7 +148,7 @@ def profile_onnx_model(
     for item in node_stats:
         item["pct"] = (float(item["ms"]) / total_ms * 100.0) if total_ms > 0 else 0.0
 
-    stage_order = ["stem", "stage1", "stage2", "stage3", "head", "mil_head", "other"]
+    stage_order = ["stem", "stage1", "stage2", "stage3", "head", "other"]
     stages_summary = []
     for st in stage_order:
         if st in stage_ms and stage_ms[st] > 0:
@@ -238,6 +236,7 @@ def collect_bad_cases(
     records: List[Dict[str, object]] = []
     buf: List[np.ndarray] = []
     buf_samples: List[IRSample] = []
+    num_skipped = 0
 
     def flush() -> None:
         if not buf:
@@ -258,12 +257,36 @@ def collect_bad_cases(
     for s in samples:
         img = read_ir_grayscale(s.ir_path)
         if img is None:
+            num_skipped += 1
             continue
         buf.append(preprocess_ir_image(img, input_size=engine.input_size))
         buf_samples.append(s)
         if len(buf) >= batch_size:
             flush()
     flush()
+
+    spoof_png = output_dir / "worst_spoof.png"
+    real_png = output_dir / "worst_real.png"
+
+    if not records:
+        spoof_png.unlink(missing_ok=True)
+        real_png.unlink(missing_ok=True)
+        summary = {
+            "protocol": str(protocol),
+            "num_samples": len(samples),
+            "num_evaluated": 0,
+            "num_skipped": num_skipped,
+            "roc_auc": 0.0,
+            "eer": 0.0,
+            "eer_threshold": 0.5,
+            "top_k": top_k,
+            "worst_spoof_attack_counts": {},
+            "worst_real_domain_counts": {},
+            "worst_spoofs": [],
+            "worst_reals": [],
+        }
+        (output_dir / "badcases.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
 
     y_true = np.asarray([int(r["label"]) for r in records], dtype=np.int64)
     scores = np.asarray([float(r["real_prob"]) for r in records], dtype=np.float64)
@@ -284,13 +307,19 @@ def collect_bad_cases(
     spoof_sheet = _make_contact_sheet(worst_spoofs, title_prefix="SPOOF")
     real_sheet = _make_contact_sheet(worst_reals, title_prefix="REAL")
     if spoof_sheet is not None:
-        cv2.imwrite(str(output_dir / "worst_spoof.png"), spoof_sheet)
+        cv2.imwrite(str(spoof_png), spoof_sheet)
+    else:
+        spoof_png.unlink(missing_ok=True)
     if real_sheet is not None:
-        cv2.imwrite(str(output_dir / "worst_real.png"), real_sheet)
+        cv2.imwrite(str(real_png), real_sheet)
+    else:
+        real_png.unlink(missing_ok=True)
 
     summary = {
         "protocol": str(protocol),
+        "num_samples": len(samples),
         "num_evaluated": len(records),
+        "num_skipped": num_skipped,
         "roc_auc": round(float(metrics["roc_auc"]), 5),
         "eer": round(float(metrics["eer"]), 5),
         "eer_threshold": round(float(metrics["eer_threshold"]), 5),
@@ -357,11 +386,22 @@ def main() -> None:
             top_k=args.top_k,
             max_samples=args.max_samples,
         )
+        if bc["num_skipped"]:
+            print(
+                f"[WARN] {bc['num_skipped']}/{bc['num_samples']} 张图片读取失败已跳过，"
+                f"请确认 --data-root 与 protocol 中的路径是否匹配"
+            )
+        if bc["num_evaluated"] == 0:
+            print("[WARN] 没有任何可读样本参与评测，badcases.json 中的指标与 Top-K 均无意义")
         print(f"评测样本数: {bc['num_evaluated']} | AUC={bc['roc_auc']:.4f} | EER={bc['eer']:.4f}")
         print(f"漏检最惨 Top-{bc['top_k']} 假脸分布: {bc['worst_spoof_attack_counts']}")
         print(f"误伤最惨 Top-{bc['top_k']} 真脸分布: {bc['worst_real_domain_counts']}")
-        print(f"[Saved] {out_dir / 'worst_spoof.png'}")
-        print(f"[Saved] {out_dir / 'worst_real.png'}")
+        for name, label in (("worst_spoof.png", "漏检假脸拼图"), ("worst_real.png", "误伤真脸拼图")):
+            sheet_path = out_dir / name
+            if sheet_path.is_file():
+                print(f"[Saved] {sheet_path}")
+            else:
+                print(f"[Skip] {label} 未生成（没有对应坏例）: {sheet_path}")
         print(f"[Saved] {out_dir / 'badcases.json'}")
     else:
         print("\n[Step 1B] 已跳过错题本导出。")

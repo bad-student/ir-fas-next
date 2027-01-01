@@ -45,6 +45,12 @@ class IRNextONNXEngine:
         )
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
+        input_shape = self.session.get_inputs()[0].shape
+        self.fixed_batch_size = (
+            int(input_shape[0])
+            if input_shape and isinstance(input_shape[0], int) and input_shape[0] > 0
+            else None
+        )
 
         meta = self.session.get_modelmeta().custom_metadata_map or {}
         self.input_size = int(meta.get("input_size", 128))
@@ -57,10 +63,26 @@ class IRNextONNXEngine:
 
     def predict_batch(self, batch_nchw: np.ndarray) -> np.ndarray:
         """Run inference on float32 [N, 1, H, W] and return P(Real) array of shape [N]."""
-        logits = self.session.run(
-            [self.output_name], {self.input_name: batch_nchw.astype(np.float32)}
-        )[0]
-        return _softmax_real_prob(logits)
+        arr = batch_nchw.astype(np.float32, copy=False)
+        n = int(arr.shape[0])
+        if n == 0:
+            return np.empty((0,), dtype=np.float32)
+
+        fb = self.fixed_batch_size
+        if fb is None or n == fb:
+            logits = self.session.run([self.output_name], {self.input_name: arr})[0]
+            return _softmax_real_prob(logits)
+
+        probs_list = []
+        for start in range(0, n, fb):
+            chunk = arr[start : start + fb]
+            valid = int(chunk.shape[0])
+            if valid < fb:
+                pad_shape = (fb - valid,) + chunk.shape[1:]
+                chunk = np.concatenate([chunk, np.zeros(pad_shape, dtype=np.float32)], axis=0)
+            logits = self.session.run([self.output_name], {self.input_name: chunk})[0]
+            probs_list.append(_softmax_real_prob(logits[:valid]))
+        return np.concatenate(probs_list, axis=0)
 
     def predict_image(self, ir_gray: np.ndarray) -> Dict[str, object]:
         t0 = time.perf_counter()

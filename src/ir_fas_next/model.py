@@ -189,8 +189,8 @@ class IRSimpleNet(nn.Module):
         self.stage2 = nn.Sequential(
             InvertedResidualBlock(c_s1, c_s2, stride=2, kernel_size=3, expand_ratio=3.5, use_cdc=use_cdc, cdc_theta=cdc_theta),
             InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
-            InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0),
-            InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0),
+            InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
+            InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
         )
 
         # Stage 3: 16 -> 8 (5x5 DW large kernel)

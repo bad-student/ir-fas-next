@@ -119,6 +119,49 @@ class TestIRSimpleNet(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(int8_prob)))
             self.assertTrue(np.all((int8_prob >= 0.0) & (int8_prob <= 1.0)))
 
+    def test_static_shape_onnx_auto_chunking_and_metadata(self) -> None:
+        torch.manual_seed(11)
+        deploy = build_ir_next_model(width_mult=1.0, cdc_theta=0.6).get_deploy_model()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fp32_path = Path(tmpdir) / "static_fp32.onnx"
+            int8_path = Path(tmpdir) / "static_int8.onnx"
+            export_fp32_onnx(
+                deploy,
+                fp32_path,
+                input_size=128,
+                metadata={"input_size": "128", "decision_threshold": "0.73"},
+                static_shape=True,
+            )
+            calib = [
+                np.random.uniform(-1.0, 1.0, size=(1, 1, 128, 128)).astype(np.float32)
+                for _ in range(8)
+            ]
+            quantize_onnx_model(
+                fp32_path, int8_path, quant_mode="static", calib_batches=calib, keep_head_fp32=True
+            )
+
+            eng_fp32 = IRNextONNXEngine(fp32_path)
+            eng_int8 = IRNextONNXEngine(int8_path)
+            self.assertEqual(eng_fp32.fixed_batch_size, 1)
+            self.assertEqual(eng_int8.fixed_batch_size, 1)
+            self.assertAlmostEqual(eng_int8.threshold, 0.73, places=4)
+
+            # Passing batch=3 into a fixed batch=1 model must auto-chunk without error
+            x_np = np.random.uniform(-1.0, 1.0, size=(3, 1, 128, 128)).astype(np.float32)
+            with torch.no_grad():
+                pt_logits = deploy(torch.from_numpy(x_np)).numpy()
+                pt_shift = pt_logits - pt_logits.max(axis=1, keepdims=True)
+                pt_prob = np.exp(pt_shift)[:, 0] / np.exp(pt_shift).sum(axis=1)
+
+            fp32_prob = eng_fp32.predict_batch(x_np)
+            int8_prob = eng_int8.predict_batch(x_np)
+            self.assertEqual(fp32_prob.shape, (3,))
+            self.assertEqual(int8_prob.shape, (3,))
+            self.assertLess(float(np.max(np.abs(pt_prob - fp32_prob))), 1e-4)
+            self.assertTrue(np.all(np.isfinite(int8_prob)))
+            self.assertEqual(eng_fp32.predict_batch(x_np[:0]).shape, (0,))
+
 
 if __name__ == "__main__":
     unittest.main()

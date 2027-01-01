@@ -40,6 +40,7 @@ def eval_onnx_engine(
     labels: List[int] = []
     attacks: List[str] = []
     domains: List[str] = []
+    num_skipped = 0
 
     buf: List[np.ndarray] = []
     t0 = time.perf_counter()
@@ -55,6 +56,7 @@ def eval_onnx_engine(
     for s in samples:
         img = read_ir_grayscale(s.ir_path)
         if img is None:
+            num_skipped += 1
             continue
         arr = preprocess_ir_image(img, input_size=engine.input_size)
         buf.append(arr)
@@ -66,14 +68,44 @@ def eval_onnx_engine(
     flush()
     elapsed = time.perf_counter() - t0
 
+    if num_skipped > 0:
+        print(
+            f"[WARN] {num_skipped}/{len(samples)} 张图片读取失败已跳过，"
+            f"请确认 --data-root 与 protocol 路径是否匹配"
+        )
+
     scores_np = np.asarray(scores, dtype=np.float64)
     labels_np = np.asarray(labels, dtype=np.int64)
     thresh = threshold_override if threshold_override is not None else engine.threshold
-    metrics = compute_iso_metrics(
-        labels_np, scores_np, threshold=thresh, attack_types=attacks, domains=domains
-    )
+    if len(scores_np) == 0:
+        print("[WARN] 没有任何可读样本参与评测")
+        metrics: Dict[str, object] = {
+            "threshold": float(thresh),
+            "eer_threshold": 0.5,
+            "apcer_max": 0.0,
+            "apcer_overall": 0.0,
+            "bpcer": 0.0,
+            "acer": 0.0,
+            "hter": 0.0,
+            "eer": 0.0,
+            "accuracy": 0.0,
+            "roc_auc": 0.0,
+            "pr_auc": 0.0,
+            "per_attack_apcer": {},
+            "per_domain_bpcer": {},
+            "tpr_at_far": {},
+            "apcer_at_bpcer": {},
+            "num_samples": 0,
+            "num_real": 0,
+            "num_spoof": 0,
+        }
+    else:
+        metrics = compute_iso_metrics(
+            labels_np, scores_np, threshold=thresh, attack_types=attacks, domains=domains
+        )
     return {
         "metrics": metrics,
+        "num_skipped": num_skipped,
         "latency_ms_per_img": round(elapsed * 1000.0 / max(1, len(scores_np)), 3),
     }, scores_np
 
