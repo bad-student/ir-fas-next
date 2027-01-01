@@ -56,7 +56,7 @@ def eval_onnx_engine(
         img = read_ir_grayscale(s.ir_path)
         if img is None:
             continue
-        arr = preprocess_ir_image(img, input_size=engine.input_size, use_clahe=engine.use_clahe)
+        arr = preprocess_ir_image(img, input_size=engine.input_size)
         buf.append(arr)
         labels.append(s.label)
         attacks.append(s.attack_type)

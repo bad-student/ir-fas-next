@@ -1,29 +1,17 @@
-"""IRCompactMILNet: Clean, pure-CNN, static-INT8-friendly IR Face Anti-Spoofing architecture.
+"""Minimal pure-CNN single-branch IR classifier for convolution block experiments.
 
-Designed around 3 orthogonal, zero-redundancy principles targeting the exact
-failure modes observed on CeFA + CASIA-SURF:
-
-1. RepCDC2d in early stages (Stem + Stage 1 + Stage 2):
-   - Illumination-invariant local gradient extraction during training.
-   - Algebraically folds into plain nn.Conv2d at deploy time (zero extra FLOPs).
-2. IRMixStyle (training-only, zero deploy cost):
-   - Random channel-wise style mixing across samples in Stage 1 & Stage 2
-     to close the CeFA <-> SURF IR sensor domain gap.
-3. Pure-CNN Large-Kernel Stage 3 (5x5 DW at 8x8) + Decoupled Local 16x16 PatchMILHead:
-   - 5x5 depthwise convolutions at 8x8 provide wide cross-region context without
-     INT8-sensitive MHSA/Softmax ops.
-   - When `local_mil_decoupled=True` (v3 default), PatchMILHead taps pure RepCDC
-     features after Stage 2[1] (strict 51x51 local RF, zero upstream global SE),
-     aggregating via `0.5 * GlobalMaxPool + 0.5 * GlobalAvgPool` to catch partial
-     cutout masks (01_e_s / 02_e_b) without global 3D curvature interference.
-   - 100% pure Conv + BN + ReLU6 + Hardsigmoid + Pool + Linear -> clean static INT8
-     (with tiny final 14-node logits/fusion head kept in FP32 to prevent tail ties).
+Architecture (128x128 grayscale -> 2-class logits: 0=Real, 1=Spoof):
+    Stem   : 128 -> 64  (3x3 Conv or RepCDC2d)
+    Stage 1:  64 -> 32  (3x InvertedResidualBlock, 3x3 DW / DW-CDC)
+    Stage 2:  32 -> 16  (4x InvertedResidualBlock, 3x3 DW / DW-CDC)
+    Stage 3:  16 ->  8  (4x InvertedResidualBlock, 5x5 DW)
+    Head   :   8 ->  1  (GlobalAvgPool -> Dropout -> Linear)
 """
 
 from __future__ import annotations
 
 import copy
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -40,10 +28,7 @@ def _make_divisible(v: float, divisor: int = 16, min_value: Optional[int] = None
 
 
 class RepCDC2d(nn.Module):
-    """Re-parameterizable Central Difference Convolution (CVPR 2020 CDCN).
-
-    Folds into a standard nn.Conv2d at deploy time with zero extra FLOPs.
-    """
+    """Single-branch Central Difference Convolution (folds into nn.Conv2d at deploy)."""
 
     def __init__(
         self,
@@ -102,53 +87,8 @@ class RepCDC2d(nn.Module):
         return self.conv
 
 
-class IRMixStyle(nn.Module):
-    """Training-only channel-wise MixStyle (ICLR 2021). Exact identity at eval/deploy."""
-
-    def __init__(self, p: float = 0.5, alpha: float = 0.1, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.p = float(p)
-        self.alpha = float(alpha)
-        self.eps = float(eps)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if (not self.training) or self.p <= 0.0 or x.size(0) < 2:
-            return x
-        if torch.rand(1, device=x.device).item() > self.p:
-            return x
-        b = x.size(0)
-        mu = x.mean(dim=(2, 3), keepdim=True)
-        sig = (x.var(dim=(2, 3), keepdim=True, unbiased=False) + self.eps).sqrt()
-        x_norm = (x - mu) / sig
-        lam = (
-            torch.distributions.Beta(self.alpha, self.alpha)
-            .sample((b, 1, 1, 1))
-            .to(device=x.device, dtype=x.dtype)
-        )
-        perm = torch.randperm(b, device=x.device)
-        mu_mix = lam * mu + (1.0 - lam) * mu[perm]
-        sig_mix = lam * sig + (1.0 - lam) * sig[perm]
-        return x_norm * sig_mix + mu_mix
-
-
-class HSEModule(nn.Module):
-    """INT8-friendly Squeeze-and-Excitation (ReLU6 + Hardsigmoid)."""
-
-    def __init__(self, channels: int, reduction: int = 4) -> None:
-        super().__init__()
-        mid = max(8, _make_divisible(channels / reduction, divisor=8, min_value=8))
-        self.pool = nn.AdaptiveAvgPool2d(1)
-        self.fc1 = nn.Conv2d(channels, mid, kernel_size=1, bias=True)
-        self.act = nn.ReLU6(inplace=True)
-        self.fc2 = nn.Conv2d(mid, channels, kernel_size=1, bias=True)
-        self.gate = nn.Hardsigmoid(inplace=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * self.gate(self.fc2(self.act(self.fc1(self.pool(x)))))
-
-
 class InvertedResidualBlock(nn.Module):
-    """Clean INT8-friendly Inverted Residual block (ReLU6, optional RepCDC, optional HSE)."""
+    """Standard MBConv block: 1x1 expand -> kxk DW (or DW-CDC) -> 1x1 project + residual."""
 
     def __init__(
         self,
@@ -159,7 +99,6 @@ class InvertedResidualBlock(nn.Module):
         expand_ratio: float = 3.0,
         use_cdc: bool = False,
         cdc_theta: float = 0.6,
-        use_se: bool = False,
     ) -> None:
         super().__init__()
         mid = _make_divisible(in_channels * expand_ratio, divisor=16)
@@ -189,64 +128,18 @@ class InvertedResidualBlock(nn.Module):
             dw,
             nn.BatchNorm2d(mid),
             nn.ReLU6(inplace=True),
-        ])
-        self.conv_expand_dw = nn.Sequential(*layers)
-        self.se: Optional[HSEModule] = HSEModule(mid) if use_se else None
-        self.project = nn.Sequential(
             nn.Conv2d(mid, out_channels, kernel_size=1, bias=False),
             nn.BatchNorm2d(out_channels),
-        )
+        ])
+        self.block = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.conv_expand_dw(x)
-        if self.se is not None:
-            h = self.se(h)
-        h = self.project(h)
-        return (x + h) if self.use_residual else h
+        out = self.block(x)
+        return (x + out) if self.use_residual else out
 
 
-class PatchMILHead(nn.Module):
-    """Active-at-inference 16x16 local Patch-Level MIL spoof detector on Stage 2.
-
-    At 16x16 resolution, each spatial cell has a genuinely local receptive field
-    (skin patch vs paper patch) rather than global face identity.
-    """
-
-    def __init__(
-        self,
-        in_channels: int,
-        mil_max_weight: float = 0.5,
-        dropout_prob: float = 0.25,
-    ) -> None:
-        super().__init__()
-        if not (0.0 <= mil_max_weight <= 1.0):
-            raise ValueError(f"mil_max_weight must be in [0, 1], got {mil_max_weight}")
-        self.mil_max_weight = float(mil_max_weight)
-        self.net = nn.Sequential(
-            nn.Conv2d(in_channels, 64, kernel_size=1, bias=False),
-            nn.BatchNorm2d(64),
-            nn.ReLU6(inplace=True),
-            nn.Dropout2d(p=dropout_prob),
-            nn.Conv2d(64, 1, kernel_size=1, bias=True),
-        )
-        self.gmp = nn.AdaptiveMaxPool2d(1)
-        self.gap = nn.AdaptiveAvgPool2d(1)
-
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        patch_map = self.net(x)  # [B, 1, 16, 16]
-        s_max = self.gmp(patch_map).flatten(1)
-        s_avg = self.gap(patch_map).flatten(1)
-        bag_logit = self.mil_max_weight * s_max + (1.0 - self.mil_max_weight) * s_avg
-        return patch_map, bag_logit
-
-
-class IRCompactMILNet(nn.Module):
-    """Compact pure-CNN IR FAS backbone with active 16x16 Patch-MIL head.
-
-    Label convention:
-        - logits[:, 0] : Real (Bona Fide)
-        - logits[:, 1] : Spoof (Presentation Attack)
-    """
+class IRSimpleNet(nn.Module):
+    """Clean single-branch CNN classifier (0 = Real, 1 = Spoof)."""
 
     def __init__(
         self,
@@ -254,21 +147,13 @@ class IRCompactMILNet(nn.Module):
         num_classes: int = 2,
         width_mult: float = 1.0,
         cdc_theta: float = 0.6,
-        mixstyle_p: float = 0.5,
-        mixstyle_alpha: float = 0.1,
-        mil_fusion_weight: float = 0.5,
-        mil_max_weight: float = 0.6,
-        dropout_prob: float = 0.3,
-        local_mil_decoupled: bool = False,
+        dropout_prob: float = 0.2,
     ) -> None:
         super().__init__()
         self.num_channels = num_channels
         self.num_classes = num_classes
         self.width_mult = float(width_mult)
         self.cdc_theta = float(cdc_theta)
-        self.mil_fusion_weight = float(mil_fusion_weight)
-        self.mil_max_weight = float(mil_max_weight)
-        self.local_mil_decoupled = bool(local_mil_decoupled)
 
         c_stem = _make_divisible(32 * width_mult, divisor=16)
         c_s1 = _make_divisible(48 * width_mult, divisor=16)
@@ -281,6 +166,7 @@ class IRCompactMILNet(nn.Module):
             if use_cdc
             else nn.Conv2d(num_channels, c_stem, kernel_size=3, stride=2, padding=1, bias=False)
         )
+
         # Stem: 128 -> 64
         self.stem = nn.Sequential(
             stem_conv,
@@ -288,67 +174,47 @@ class IRCompactMILNet(nn.Module):
             nn.ReLU6(inplace=True),
             InvertedResidualBlock(
                 c_stem, c_stem, stride=1, kernel_size=3, expand_ratio=1.0,
-                use_cdc=use_cdc, cdc_theta=cdc_theta, use_se=False,
+                use_cdc=use_cdc, cdc_theta=cdc_theta,
             ),
         )
 
-        # Stage 1: 64 -> 32 (omit global SE when local_mil_decoupled=True so MIL stays strictly local)
+        # Stage 1: 64 -> 32
         self.stage1 = nn.Sequential(
             InvertedResidualBlock(c_stem, c_s1, stride=2, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
             InvertedResidualBlock(c_s1, c_s1, stride=1, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
-            InvertedResidualBlock(
-                c_s1,
-                c_s1,
-                stride=1,
-                kernel_size=3,
-                expand_ratio=3.0,
-                use_cdc=use_cdc,
-                cdc_theta=cdc_theta,
-                use_se=(not self.local_mil_decoupled),
-            ),
+            InvertedResidualBlock(c_s1, c_s1, stride=1, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
         )
-        self.mixstyle1 = IRMixStyle(p=mixstyle_p, alpha=mixstyle_alpha)
 
         # Stage 2: 32 -> 16
         self.stage2 = nn.Sequential(
             InvertedResidualBlock(c_s1, c_s2, stride=2, kernel_size=3, expand_ratio=3.5, use_cdc=use_cdc, cdc_theta=cdc_theta),
             InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0, use_cdc=use_cdc, cdc_theta=cdc_theta),
-            InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0, use_se=True),
-            InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0, use_se=True),
+            InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0),
+            InvertedResidualBlock(c_s2, c_s2, stride=1, kernel_size=3, expand_ratio=3.0),
         )
-        self.mixstyle2 = IRMixStyle(p=mixstyle_p, alpha=mixstyle_alpha)
 
-        # Stage 3: 16 -> 8 (5x5 DW large kernels for cross-region facial context, pure CNN)
+        # Stage 3: 16 -> 8 (5x5 DW large kernel)
         self.stage3 = nn.Sequential(
             InvertedResidualBlock(c_s2, c_s3, stride=2, kernel_size=5, expand_ratio=3.5),
             InvertedResidualBlock(c_s3, c_s3, stride=1, kernel_size=5, expand_ratio=3.0),
-            InvertedResidualBlock(c_s3, c_s3, stride=1, kernel_size=5, expand_ratio=3.0, use_se=True),
-            InvertedResidualBlock(c_s3, c_s3, stride=1, kernel_size=5, expand_ratio=3.0, use_se=True),
+            InvertedResidualBlock(c_s3, c_s3, stride=1, kernel_size=5, expand_ratio=3.0),
+            InvertedResidualBlock(c_s3, c_s3, stride=1, kernel_size=5, expand_ratio=3.0),
         )
 
-        # Branch A: Global Semantic Head (GAP + GMP)
-        self.gap = nn.AdaptiveAvgPool2d(1)
-        self.gmp = nn.AdaptiveMaxPool2d(1)
+        # Classification Head: 8x8 -> 1x1 -> 2 logits
+        self.pool = nn.AdaptiveAvgPool2d(1)
         self.dropout = nn.Dropout(p=dropout_prob)
-        self.global_cls = nn.Linear(c_s3 * 2, num_classes, bias=True)
-
-        # Branch B: Active-at-Inference 16x16 Local Patch-MIL Head on Stage 2
-        self.patch_mil_head = PatchMILHead(
-            in_channels=c_s2, mil_max_weight=mil_max_weight, dropout_prob=min(0.3, dropout_prob)
-        )
+        self.fc = nn.Linear(c_s3, num_classes, bias=True)
 
         self._init_weights()
 
     def _init_weights(self) -> None:
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
-                if m.out_channels == 1:
-                    nn.init.normal_(m.weight, std=0.01)
-                else:
-                    nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
-            elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d)):
+            elif isinstance(m, nn.BatchNorm2d):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
             elif isinstance(m, nn.Linear):
@@ -356,96 +222,45 @@ class IRCompactMILNet(nn.Module):
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
 
-    def forward(
-        self, x: torch.Tensor, return_details: bool = False
-    ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.stem(x)
-        x = self.mixstyle1(self.stage1(x))
-        if self.local_mil_decoupled:
-            # Tap local 16x16 RepCDC features BEFORE stage2[2]/stage2[3] global SE blocks (strict RF=51x51)
-            feat_s2_local = self.stage2[1](self.stage2[0](x))
-            feat_s2 = self.mixstyle2(self.stage2[3](self.stage2[2](feat_s2_local)))
-            mil_in = feat_s2_local
-        else:
-            feat_s2 = self.mixstyle2(self.stage2(x))  # [B, c_s2, 16, 16]
-            mil_in = feat_s2
-        feat_s3 = self.stage3(feat_s2)            # [B, c_s3, 8, 8]
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        x = self.pool(x).flatten(1)
+        return self.fc(self.dropout(x))
 
-        # Global branch
-        g = torch.cat([self.gap(feat_s3).flatten(1), self.gmp(feat_s3).flatten(1)], dim=1)
-        global_logits = self.global_cls(self.dropout(g))
-
-        # Local 16x16 Patch-MIL branch (always active!)
-        patch_map, bag_spoof_logit = self.patch_mil_head(mil_in)
-        mil_2cls = torch.cat([-0.5 * bag_spoof_logit, 0.5 * bag_spoof_logit], dim=1)
-
-        final_logits = global_logits + self.mil_fusion_weight * mil_2cls
-
-        if not torch.jit.is_tracing() and (self.training or return_details):
-            return {
-                "logits": final_logits,
-                "global_logits": global_logits,
-                "mil_2cls": mil_2cls,
-                "patch_spoof_map": patch_map,
-                "bag_spoof_logit": bag_spoof_logit,
-            }
-        return final_logits
-
-    def reparameterize_for_deploy(self, temperature: float = 1.0) -> "IRCompactMILNet":
-        """Fold RepCDC2d into standard nn.Conv2d and fold optional temperature."""
-        if temperature <= 0.0:
-            raise ValueError(f"temperature must be > 0, got {temperature}")
+    def reparameterize_for_deploy(self) -> "IRSimpleNet":
+        """Fold all RepCDC2d modules into standard nn.Conv2d."""
         self.eval()
         for module in self.modules():
             if isinstance(module, RepCDC2d):
                 module.reparameterize()
-
-        if temperature != 1.0:
-            inv_t = 1.0 / float(temperature)
-            with torch.no_grad():
-                self.global_cls.weight.mul_(inv_t)
-                if self.global_cls.bias is not None:
-                    self.global_cls.bias.mul_(inv_t)
-                last_conv = self.patch_mil_head.net[-1]
-                if isinstance(last_conv, nn.Conv2d):
-                    last_conv.weight.mul_(inv_t)
-                    if last_conv.bias is not None:
-                        last_conv.bias.mul_(inv_t)
         return self
 
-    def get_deploy_model(self, temperature: float = 1.0) -> "IRCompactMILNet":
+    def get_deploy_model(self) -> "IRSimpleNet":
         deploy_model = copy.deepcopy(self).cpu()
-        deploy_model.reparameterize_for_deploy(temperature=temperature)
+        deploy_model.reparameterize_for_deploy()
         return deploy_model
 
 
 def build_ir_next_model(
-    arch: str = "ir_compact_mil",
+    arch: str = "ir_simple",
     num_channels: int = 1,
     num_classes: int = 2,
     width_mult: float = 1.0,
     cdc_theta: float = 0.6,
-    mixstyle_p: float = 0.5,
-    mixstyle_alpha: float = 0.1,
-    mil_fusion_weight: float = 0.5,
-    mil_max_weight: float = 0.6,
-    dropout_prob: float = 0.3,
-    local_mil_decoupled: bool = False,
-) -> IRCompactMILNet:
+    dropout_prob: float = 0.2,
+) -> IRSimpleNet:
     arch_norm = arch.strip().lower()
-    if arch_norm != "ir_compact_mil":
-        raise ValueError(f"Unsupported arch={arch!r}, expected 'ir_compact_mil'")
-    return IRCompactMILNet(
+    if arch_norm != "ir_simple":
+        raise ValueError(f"Unsupported arch={arch!r}, expected 'ir_simple'")
+    return IRSimpleNet(
         num_channels=num_channels,
         num_classes=num_classes,
         width_mult=width_mult,
         cdc_theta=cdc_theta,
-        mixstyle_p=mixstyle_p,
-        mixstyle_alpha=mixstyle_alpha,
-        mil_fusion_weight=mil_fusion_weight,
-        mil_max_weight=mil_max_weight,
         dropout_prob=dropout_prob,
-        local_mil_decoupled=local_mil_decoupled,
     )
 
 

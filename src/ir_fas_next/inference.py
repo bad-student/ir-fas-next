@@ -1,4 +1,4 @@
-"""Lightweight PyTorch-free ONNX Runtime edge inference engine for IR-FAS-Next."""
+"""Minimal PyTorch-free ONNX Runtime inference engine for IRSimpleNet."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def _softmax_real_prob(logits: np.ndarray) -> np.ndarray:
 
 
 class IRNextONNXEngine:
-    """Single-image / batch ONNX Runtime inference engine for IRSpecGeoNet."""
+    """Single-image / batch ONNX Runtime inference engine."""
 
     def __init__(
         self,
@@ -48,7 +48,6 @@ class IRNextONNXEngine:
 
         meta = self.session.get_modelmeta().custom_metadata_map or {}
         self.input_size = int(meta.get("input_size", 128))
-        self.use_clahe = meta.get("use_clahe", "false").lower() == "true"
         self.threshold = (
             float(threshold)
             if threshold is not None
@@ -65,9 +64,7 @@ class IRNextONNXEngine:
 
     def predict_image(self, ir_gray: np.ndarray) -> Dict[str, object]:
         t0 = time.perf_counter()
-        tensor = preprocess_ir_image(
-            ir_gray, input_size=self.input_size, use_clahe=self.use_clahe
-        )[np.newaxis, ...]
+        tensor = preprocess_ir_image(ir_gray, input_size=self.input_size)[np.newaxis, ...]
         real_prob = float(self.predict_batch(tensor)[0])
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         is_real = real_prob >= self.threshold
@@ -82,7 +79,7 @@ class IRNextONNXEngine:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="IR-FAS-Next ONNX edge inference")
+    parser = argparse.ArgumentParser(description="IR-FAS ONNX edge inference")
     parser.add_argument("--onnx", type=str, required=True, help="Path to ONNX model")
     parser.add_argument("--image", type=str, required=True, help="Path to IR image")
     parser.add_argument("--threshold", type=float, default=None, help="Override P(Real) threshold")
