@@ -50,6 +50,19 @@ python scripts/evaluate.py \
   --onnx-fp32 ./output/exp_cdc06/model_fp32.onnx \
   --onnx-int8 ./output/exp_cdc06/model_int8.onnx \
   --output-json ./output/exp_cdc06/eval_final_test.json
+
+# 7. 第 1 步体检（按 Stage 统计耗时 + 导出最惨 20 张错题拼图）
+python scripts/diagnose_step1.py \
+  --onnx ./output/exp_cdc06/model_int8.onnx \
+  --protocol ./protocols/stage_a_val.txt \
+  --output-dir ./output/exp_cdc06/diag_step1
+
+# 8. 第 2 步拍片（导出特征图对比 + 权重/激活分布量化风险检查）
+python scripts/diagnose_step2.py \
+  --checkpoint ./output/exp_cdc06/checkpoint_best.pth \
+  --badcases-json ./output/exp_cdc06/diag_step1/badcases.json \
+  --protocol ./protocols/stage_a_val.txt \
+  --output-dir ./output/exp_cdc06/diag_step2
 ```
 
 ## 接下来怎么替换卷积块做实验
